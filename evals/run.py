@@ -79,7 +79,11 @@ def http(method: str, url: str, body: dict | None = None, token: str | None = No
     except ValueError:
         payload = raw.decode(errors="replace")
     if expect is not None and status not in expect:
-        raise EvalError(f"{method} {url}: status {status} (esperado {list(expect)}): {str(payload)[:300]}")
+        detail = str(payload)
+        if "<html" in detail.lower():
+            title = re.search(r"<title>(.*?)</title>", detail, re.IGNORECASE | re.DOTALL)
+            detail = f"página de erro: {title.group(1).strip() if title else 'HTML'}"
+        raise EvalError(f"{method} {url}: status {status} (esperado {list(expect)}): {' '.join(detail.split())[:300]}")
     return status, payload
 
 
@@ -369,27 +373,28 @@ def run_trace_step(item: Item, step: dict, entry: dict) -> None:
 
 def run_item(item: Item) -> dict:
     started = time.time()
-    status, error = "PASS", None
-    try:
+    errors: list[str] = []
+
+    def guarded(steps: list[dict], phase: str) -> None:
         try:
-            for step in item.spec["steps"]:
+            for step in steps:
                 run_step(item, step)
-        finally:
-            for step in item.spec.get("cleanup", []):
-                run_step(item, step)
-    except EvalError as exc:
-        status, error = "ERROR", str(exc)
-    except Exception as exc:  # um bug no avaliador também é ERROR, nunca PASS
-        status, error = "ERROR", f"falha interna do avaliador: {exc!r}\n{traceback.format_exc(limit=3)}"
-    if status == "PASS" and item.reasons:
-        status = "FAIL"
+        except EvalError as exc:
+            errors.append(f"{phase}{exc}")
+        except Exception as exc:  # um bug no avaliador também é ERROR, nunca PASS
+            errors.append(f"{phase}falha interna do avaliador: {exc!r}\n{traceback.format_exc(limit=3)}")
+
+    guarded(item.spec["steps"], "")
+    # A limpeza roda sempre; se ela falhar, o estado ficou sujo e o item também é ERROR.
+    guarded(item.spec.get("cleanup", []), "limpeza: ")
+    status = "ERROR" if errors else ("FAIL" if item.reasons else "PASS")
     result = {
         "id": item.spec["id"],
         "kind": item.kind,
         "incident": item.spec.get("incident"),
         "description": item.spec.get("description"),
         "status": status,
-        "reasons": ([error] if error else []) + item.reasons,
+        "reasons": errors + item.reasons,
         "duration_ms": round((time.time() - started) * 1000),
         "steps": item.log,
     }
