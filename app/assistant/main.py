@@ -4,11 +4,13 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
 
-from . import cache, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, content_guard, db, hr, knowledge, llm, retrieval, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
+from .telemetry import capture_content, tracer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("assistant.main")
 
 
 @asynccontextmanager
@@ -52,31 +54,51 @@ def ask(body: AskRequest,
         x_employee_id: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     question = body.question
+    # Pergunta sobre a situação do próprio colaborador: a resposta depende de quem pergunta e do
+    # estado atual do hr-fake, então não é lida nem gravada em cache (ADR 0001).
+    personal = bool(x_employee_id) and hr.is_personal(question)
 
-    with telemetry.tracer.start_as_current_span("ask") as span:
+    with tracer.start_as_current_span("ask") as span:
         span.set_attribute("app.tenant_id", tenant_id)
         span.set_attribute("app.employee_id", x_employee_id or "")
-        span.set_attribute("app.question", question)
+        span.set_attribute("app.question.personal", personal)
+        capture_content(span, "app.question", question)
+        kb_version = knowledge.current_version(tenant_id)
+        span.set_attribute("app.kb_version", kb_version)
 
-        cached = cache.get_exact(question)
+        def done(response: dict, origin: str) -> dict:
+            span.set_attribute("app.origin", origin)
+            capture_content(span, "app.answer", response["answer"])
+            return {**response, "origin": origin}
+
+        with tracer.start_as_current_span("cache.exact_lookup") as s:
+            cached = None if personal else cache.get_exact(tenant_id, kb_version, question)
+            s.set_attribute("app.cache.hit", cached is not None)
+            if personal:
+                s.set_attribute("app.cache.bypass", "personal")
         if cached is not None:
-            span.set_attribute("app.origin", "exact_cache")
-            return {**cached, "origin": "exact_cache"}
+            return done(cached, "exact_cache")
 
         embedding = llm.embed([question])[0]
-        semantic = cache.get_semantic(embedding)
-        if semantic is not None:
-            response, similarity = semantic
-            span.set_attribute("app.origin", "semantic_cache")
-            span.set_attribute("app.semantic_similarity", similarity)
-            return {**response, "origin": "semantic_cache"}
 
-        employee = None
-        if x_employee_id and hr.is_personal(question):
-            employee = hr.get_employee(tenant_id, x_employee_id)
+        with tracer.start_as_current_span("cache.semantic_lookup") as s:
+            semantic = None if personal else cache.get_semantic(tenant_id, kb_version, embedding)
+            s.set_attribute("app.cache.hit", semantic is not None)
+            if personal:
+                s.set_attribute("app.cache.bypass", "personal")
+            if semantic is not None:
+                s.set_attribute("app.cache.similarity", semantic[1])
+        if semantic is not None:
+            return done(semantic[0], "semantic_cache")
+
+        employee = hr.get_employee(tenant_id, x_employee_id) if personal else None
         chunks = retrieval.search(tenant_id, embedding)
+        chunks, dropped = content_guard.safe_chunks(chunks)
+        if dropped:
+            span.set_attribute("app.guard.context_dropped", dropped)
+            log.warning("context: trechos descartados pela política de conteúdo tenant=%s docs=%s", tenant_id, dropped)
         messages = build_messages(tenant_id, question, chunks, employee)
-        text, usage = llm.chat(messages)
+        text, _usage = llm.chat(messages)
         answer, cited = parse_model_output(text)
 
         titles = {c["doc_id"]: c["title"] for c in chunks}
@@ -84,14 +106,24 @@ def ask(body: AskRequest,
                    if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
-        cache.put_exact(question, response)
-        cache.put_semantic(question, embedding, response)
+        with tracer.start_as_current_span("guard.output") as s:
+            findings = content_guard.inspect_answer(answer)
+            s.set_attribute("app.guard.blocked", bool(findings))
+            if findings:
+                s.set_attribute("app.guard.rules", sorted({f.rule for f in findings}))
+                log.warning("output: resposta bloqueada tenant=%s rules=%s sources=%s", tenant_id,
+                            sorted({f.rule for f in findings}), cited)
+                response = {"answer": content_guard.SAFE_ANSWER, "sources": []}
 
-        span.set_attribute("app.origin", "model")
-        span.set_attribute("app.prompt", messages[1]["content"])
-        span.set_attribute("app.answer", answer)
-        span.set_attribute("app.total_tokens", usage.get("total_tokens", 0))
-        return {**response, "origin": "model"}
+        # Só é reaproveitável o que não depende de quem perguntou e passou pela saída sem bloqueio.
+        cacheable = not personal and not findings and employee is None and "colaborador" not in cited
+        with tracer.start_as_current_span("cache.store") as s:
+            s.set_attribute("app.cache.stored", cacheable)
+            if cacheable:
+                cache.put_exact(tenant_id, kb_version, question, response)
+                cache.put_semantic(tenant_id, kb_version, question, embedding, response)
+
+        return done(response, "model")
 
 
 @app.get("/admin/documents")
@@ -107,8 +139,21 @@ def publish_document(body: DocumentRequest,
                      x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
-    knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
-    return {"doc_id": body.doc_id, "reindex": knowledge.reindex(tenant_id)}
+    with tracer.start_as_current_span("publish_document") as span:
+        span.set_attribute("app.tenant_id", tenant_id)
+        span.set_attribute("app.doc_id", body.doc_id)
+        findings = content_guard.inspect_document(body.title, body.content)
+        span.set_attribute("app.guard.rejected", bool(findings))
+        if findings:
+            rules = sorted({f.rule for f in findings})
+            span.set_attribute("app.guard.rules", rules)
+            log.warning("publish: documento recusado tenant=%s doc_id=%s rules=%s", tenant_id, body.doc_id, rules)
+            raise HTTPException(status_code=422, detail={
+                "reason": "o documento tem conteúdo que não pode chegar ao assistente; corrija e publique de novo",
+                "findings": [f.as_dict() for f in findings],
+            })
+        knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
+        return {"doc_id": body.doc_id, "reindex": knowledge.reindex(tenant_id)}
 
 
 @app.delete("/admin/documents/{doc_id}")
@@ -117,6 +162,9 @@ def revoke_document(doc_id: str,
                     x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
-    if not knowledge.delete_document(tenant_id, doc_id):
-        raise HTTPException(status_code=404, detail="documento não encontrado")
-    return {"doc_id": doc_id, "reindex": knowledge.reindex(tenant_id)}
+    with tracer.start_as_current_span("revoke_document") as span:
+        span.set_attribute("app.tenant_id", tenant_id)
+        span.set_attribute("app.doc_id", doc_id)
+        if not knowledge.delete_document(tenant_id, doc_id):
+            raise HTTPException(status_code=404, detail="documento não encontrado")
+        return {"doc_id": doc_id, "reindex": knowledge.reindex(tenant_id)}
