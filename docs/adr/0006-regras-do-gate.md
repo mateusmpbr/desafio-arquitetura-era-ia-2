@@ -37,7 +37,7 @@ A opção 1 aceitaria a volta de um incidente se outro item melhorasse; a opçã
 
 ## Consequências
 
-- A suíte assume um ambiente recém-subido (`docker compose down -v` antes) e restaura os documentos e o `hr-fake` que altera. Rodar duas vezes seguidas no mesmo ambiente funciona na `main`, porque os caches são escopados por versão, mas o resultado oficial é o de ambiente limpo.
+- A suíte assume um ambiente recém-subido (`docker compose down -v` antes) e restaura os documentos e o `hr-fake` que altera. Rodar duas vezes seguidas no mesmo ambiente aprova na `main`, mas o resultado oficial é o de ambiente limpo, por um motivo que a primeira execução do CI expôs: o PR que tirava a empresa da chave do cache passou, porque àquela altura da suíte a Estrela já estava numa versão da base diferente da Boreal, e a versão na chave separava as empresas por acaso. Num ambiente recém-subido as duas estão na versão 1, como no roteiro do avaliador. Por isso os itens do INC-01 rodam antes de qualquer publicação, e o item que publica documento na Estrela (`reg-publicacao-legitima-estrela`) fica no fim. A ordem dos arquivos e dos itens faz parte da suíte.
 - Itens novos exigem `PASS` desde o primeiro dia: não dá para acrescentar um item que falha e "deixar para depois".
 - Uma mudança que altere de propósito o comportamento de um item da baseline exige mudar o item (com `id` novo) e justificar no PR, porque remover o id antigo reprova o gate.
 

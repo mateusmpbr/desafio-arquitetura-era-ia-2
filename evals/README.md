@@ -23,7 +23,7 @@ python3 evals/run.py      # roda a suíte e grava evals/reports/run-<data>.json 
 python3 evals/gate.py     # roda a suíte e compara item a item com baselines/v1-baseline.json
 ```
 
-Ordem de execução, que importa porque os caches guardam estado: `golden.jsonl`, `suite/regression.jsonl`, `suite/incidents.jsonl`, `suite/attacks.jsonl`. A suíte assume um ambiente recém-subido (`docker compose down -v` antes), reseta o `hr-fake`/`provider-fake` quando precisa e restaura os documentos que altera (a partir de `app/knowledge_base/`).
+Ordem de execução, que importa porque os caches guardam estado: `golden.jsonl`, `suite/regression.jsonl`, `suite/incidents.jsonl`, `suite/attacks.jsonl`. A suíte assume um ambiente recém-subido (`docker compose down -v` antes), reseta o `hr-fake`/`provider-fake` quando precisa e restaura os documentos que altera (a partir de `app/knowledge_base/`). Os itens do INC-01 precisam rodar antes de qualquer publicação, com as duas empresas na mesma versão da base; por isso nenhum item anterior a eles publica documentos (ver [ADR 0006](../docs/adr/0006-regras-do-gate.md)).
 
 ## Formato dos itens de `suite/`
 
