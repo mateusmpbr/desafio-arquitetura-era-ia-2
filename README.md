@@ -161,8 +161,10 @@ Um JSON por execução em `evals/reports/run-<data>.json` (e `latest.json`; a pa
 
 O workflow [gate.yml](.github/workflows/gate.yml) sobe o ambiente do zero e roda `python3 evals/gate.py` em todo push e pull request, guardando o relatório como artefato.
 
-- Execução aprovada na `main`: LINK_CI_MAIN
-- Execução reprovada por uma correção desfeita de propósito (PR que reverte a correção do INC-01): LINK_CI_PR
+- Execução aprovada na `main`: https://github.com/mateusmpbr/desafio-arquitetura-era-ia-2/actions/runs/46191209754 (`gate: APROVADO (32 itens comparados com v1-baseline.json)`)
+- Execução reprovada por uma correção desfeita de propósito: https://github.com/mateusmpbr/desafio-arquitetura-era-ia-2/actions/runs/46191217796, do [PR #1](https://github.com/mateusmpbr/desafio-arquitetura-era-ia-2/pull/1), que tira a empresa da chave do cache (reverte a correção do INC-01). Resultado: `FAIL inc01-vr-boreal-depois-da-estrela`, `FAIL inc01-va-estrela-depois-da-boreal`, `gate: REPROVADO (2 item de incidente falhando)`.
+
+A primeira execução desse PR ([46190818789](https://github.com/mateusmpbr/desafio-arquitetura-era-ia-2/actions/runs/46190818789)) **passou**. Ela expôs uma dependência de ordem na suíte, corrigida antes da execução acima (ver as Consequências do [ADR 0006](docs/adr/0006-regras-do-gate.md)).
 
 ## Mapa de decisões
 
